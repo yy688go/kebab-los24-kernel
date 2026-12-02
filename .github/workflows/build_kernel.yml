@@ -49,19 +49,32 @@ jobs:
           rm -f clang.tar.gz
           ./clang/bin/clang --version
 
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-kebab-${{ inputs.kernel_branch || 'lineage-24.0' }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-kebab-${{ inputs.kernel_branch || 'lineage-24.0' }}-
+
       - name: Configure and build kernel Image
         env:
           KBUILD_BUILD_USER: android
           KBUILD_BUILD_HOST: github-actions
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPRESS: 1
+          CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
         run: |
           export PATH="$PWD/clang/bin:$PATH"
+          ccache -z
           MAKE_ARGS=(
             -C kernel
             O=../out
             ARCH=arm64
             LLVM=1
             LLVM_IAS=1
-            CC=clang
+            CC="ccache clang"
             LD=ld.lld
             AR=llvm-ar
             NM=llvm-nm
@@ -74,6 +87,8 @@ jobs:
 
           make "${MAKE_ARGS[@]}" vendor/kona-perf_defconfig vendor/oplus.config
           make -j"$(nproc)" "${MAKE_ARGS[@]}" Image
+
+          ccache -s
 
           ls -lh out/arch/arm64/boot/Image
 

@@ -1,0 +1,99 @@
+name: Build OnePlus 8T (kebab) LOS 24.0 Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'LineageOS kernel branch'
+        required: true
+        default: 'lineage-24.0'
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git \
+            libssl-dev libelf-dev python3 unzip zip cpio \
+            libncurses5-dev xz-utils
+
+      - name: Clone LineageOS sm8250 kernel source
+        run: |
+          git clone --depth=1 -b "${{ inputs.kernel_branch || 'lineage-24.0' }}" \
+            https://github.com/LineageOS/android_kernel_oneplus_sm8250.git kernel
+
+      - name: Apply schedutil efficient_freq + up_delay patch
+        run: |
+          cd kernel
+          git apply ../patches/0001-schedutil-efficient-freq-up-delay.patch
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add kernel/sched/cpufreq_schedutil.c
+          git commit -m "schedutil: add efficient_freq and up_delay tunables"
+
+      - name: Download ZyCromerZ Clang toolchain
+        run: |
+          mkdir -p clang
+          CLANG_URL=$(curl -sL https://raw.githubusercontent.com/ZyCromerZ/Clang/main/Clang-main-link.txt)
+          echo "Downloading Clang from: $CLANG_URL"
+          curl -sL "$CLANG_URL" -o clang.tar.gz
+          tar -xzf clang.tar.gz -C clang
+          rm -f clang.tar.gz
+          ./clang/bin/clang --version
+
+      - name: Configure and build kernel Image
+        env:
+          KBUILD_BUILD_USER: android
+          KBUILD_BUILD_HOST: github-actions
+        run: |
+          export PATH="$PWD/clang/bin:$PATH"
+          MAKE_ARGS=(
+            -C kernel
+            O=../out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
+
+          make "${MAKE_ARGS[@]}" vendor/kona-perf_defconfig vendor/oplus.config
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image
+
+          ls -lh out/arch/arm64/boot/Image
+
+      - name: Package AnyKernel3 flashable zip
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/LICENSE
+          cp out/arch/arm64/boot/Image AnyKernel3/Image
+          cp anykernel/anykernel.sh AnyKernel3/anykernel.sh
+          chmod +x AnyKernel3/anykernel.sh
+
+          BUILD_DATE=$(date +%Y%m%d-%H%M)
+          mkdir -p artifacts
+          cp out/arch/arm64/boot/Image "artifacts/Image-kebab-los24-${BUILD_DATE}"
+          (cd AnyKernel3 && zip -r9 "../artifacts/AnyKernel3-kebab-los24-schedutil-${BUILD_DATE}.zip" .)
+          ls -lh artifacts/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kebab-los24-schedutil-kernel
+          path: artifacts/
+          retention-days: 30

@@ -1,0 +1,305 @@
+diff --git a/kernel/sched/cpufreq_schedutil.c b/kernel/sched/cpufreq_schedutil.c
+index bed5b01..96bc970 100644
+--- a/kernel/sched/cpufreq_schedutil.c
++++ b/kernel/sched/cpufreq_schedutil.c
+@@ -17,6 +17,8 @@
+ #include <trace/events/power.h>
+ #include <linux/sched/sysctl.h>
+ 
++#define MAX_EFF_STEPS 16
++
+ struct sugov_tunables {
+ 	struct gov_attr_set	attr_set;
+ 	unsigned int		up_rate_limit_us;
+@@ -25,6 +27,11 @@ struct sugov_tunables {
+ 	unsigned int		hispeed_freq;
+ 	unsigned int		rtg_boost_freq;
+ 	bool			pl;
++	raw_spinlock_t		eff_lock;
++	unsigned int		efficient_freq[MAX_EFF_STEPS];
++	int			nefficient_freq;
++	unsigned int		up_delay[MAX_EFF_STEPS];
++	int			nup_delay;
+ };
+ 
+ struct sugov_policy {
+@@ -48,6 +55,8 @@ struct sugov_policy {
+ 	unsigned int		next_freq;
+ 	unsigned int		cached_raw_freq;
+ 	unsigned int		prev_cached_raw_freq;
++	u64			first_hp_request_time;
++	int			current_step;
+ 
+ 	/* The next fields are only needed if fast switch cannot be used: */
+ 	struct			irq_work irq_work;
+@@ -263,12 +272,84 @@ static void sugov_calc_avg_cap(struct sugov_policy *sg_policy, u64 curr_ws,
+ 	sg_policy->last_ws = curr_ws;
+ }
+ 
++static int match_nearest_efficient_step(unsigned int freq, int max_steps,
++					const unsigned int *freq_table)
++{
++	int i;
++
++	for (i = 0; i < max_steps; i++) {
++		if (freq_table[i] >= freq)
++			return i;
++	}
++
++	return max_steps - 1;
++}
++
++static unsigned int sugov_apply_efficient_freq(struct sugov_policy *sg_policy,
++					       u64 time, unsigned int freq)
++{
++	struct sugov_tunables *tunables = sg_policy->tunables;
++	unsigned long flags;
++	unsigned int eff_freq;
++	u64 delay_ns;
++	int max_steps, step;
++
++	raw_spin_lock_irqsave(&tunables->eff_lock, flags);
++
++	max_steps = min(tunables->nefficient_freq, tunables->nup_delay);
++	if (max_steps <= 0) {
++		WRITE_ONCE(sg_policy->first_hp_request_time, 0);
++		sg_policy->current_step = 0;
++		goto out;
++	}
++
++	step = sg_policy->current_step;
++	if (step >= max_steps)
++		step = max_steps - 1;
++
++	eff_freq = tunables->efficient_freq[step];
++	delay_ns = (u64)tunables->up_delay[step] * NSEC_PER_MSEC;
++
++	if (!eff_freq || !delay_ns) {
++		WRITE_ONCE(sg_policy->first_hp_request_time, 0);
++		goto out;
++	}
++
++	if (freq <= eff_freq) {
++		sg_policy->current_step =
++			match_nearest_efficient_step(freq, max_steps,
++						     tunables->efficient_freq);
++		WRITE_ONCE(sg_policy->first_hp_request_time, 0);
++	} else if (!sg_policy->first_hp_request_time) {
++		freq = eff_freq;
++		WRITE_ONCE(sg_policy->first_hp_request_time, time);
++	} else if (time < sg_policy->first_hp_request_time + delay_ns) {
++		freq = eff_freq;
++	} else if (step + 1 < max_steps) {
++		step++;
++		sg_policy->current_step = step;
++		eff_freq = tunables->efficient_freq[step];
++		if (freq > eff_freq && eff_freq > 0) {
++			freq = eff_freq;
++			WRITE_ONCE(sg_policy->first_hp_request_time, time);
++		} else {
++			WRITE_ONCE(sg_policy->first_hp_request_time, 0);
++		}
++	}
++
++out:
++	raw_spin_unlock_irqrestore(&tunables->eff_lock, flags);
++	return cpufreq_driver_resolve_freq(sg_policy->policy, freq);
++}
++
+ static void sugov_fast_switch(struct sugov_policy *sg_policy, u64 time,
+ 			      unsigned int next_freq)
+ {
+ 	struct cpufreq_policy *policy = sg_policy->policy;
+ 	unsigned int cpu;
+ 
++	next_freq = sugov_apply_efficient_freq(sg_policy, time, next_freq);
++
+ 	if (!sugov_update_next_freq(sg_policy, time, next_freq))
+ 		return;
+ 
+@@ -288,6 +369,8 @@ static void sugov_fast_switch(struct sugov_policy *sg_policy, u64 time,
+ static void sugov_deferred_update(struct sugov_policy *sg_policy, u64 time,
+ 				  unsigned int next_freq)
+ {
++	next_freq = sugov_apply_efficient_freq(sg_policy, time, next_freq);
++
+ 	if (!sugov_update_next_freq(sg_policy, time, next_freq))
+ 		return;
+ 
+@@ -329,7 +412,8 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
+ 	freq = map_util_freq(util, freq, max);
+ 	trace_sugov_next_freq(policy->cpu, util, max, freq);
+ 
+-	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
++	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update &&
++	    !READ_ONCE(sg_policy->first_hp_request_time))
+ 		return sg_policy->next_freq;
+ 
+ 	sg_policy->need_freq_update = false;
+@@ -1065,10 +1149,119 @@ static ssize_t pl_store(struct gov_attr_set *attr_set, const char *buf,
+ 	return count;
+ }
+ 
++static int parse_eff_array(const char *buf, unsigned int *out, int max_len)
++{
++	const char *cp = buf;
++	int n = 0;
++
++	while (n < max_len && *cp) {
++		unsigned int val;
++
++		while (*cp == ' ' || *cp == '\t')
++			cp++;
++		if (*cp == '\0' || *cp == '\n')
++			break;
++		if (sscanf(cp, "%u", &val) != 1)
++			return -EINVAL;
++		out[n++] = val;
++		cp = strpbrk(cp, " \t\n");
++		if (!cp)
++			break;
++	}
++
++	return n > 0 ? n : -EINVAL;
++}
++
++static ssize_t efficient_freq_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
++	unsigned long flags;
++	ssize_t ret = 0;
++	int i;
++
++	raw_spin_lock_irqsave(&tunables->eff_lock, flags);
++	for (i = 0; i < tunables->nefficient_freq; i++)
++		ret += scnprintf(buf + ret, PAGE_SIZE - ret, "%u%s",
++				 tunables->efficient_freq[i],
++				 i + 1 < tunables->nefficient_freq ? " " : "\n");
++	raw_spin_unlock_irqrestore(&tunables->eff_lock, flags);
++
++	return ret;
++}
++
++static ssize_t efficient_freq_store(struct gov_attr_set *attr_set,
++				    const char *buf, size_t count)
++{
++	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
++	struct sugov_policy *sg_policy;
++	unsigned int tmp[MAX_EFF_STEPS];
++	unsigned long flags;
++	int n;
++
++	n = parse_eff_array(buf, tmp, MAX_EFF_STEPS);
++	if (n < 0)
++		return n;
++
++	raw_spin_lock_irqsave(&tunables->eff_lock, flags);
++	memcpy(tunables->efficient_freq, tmp, n * sizeof(unsigned int));
++	tunables->nefficient_freq = n;
++	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
++		sg_policy->current_step = 0;
++		WRITE_ONCE(sg_policy->first_hp_request_time, 0);
++	}
++	raw_spin_unlock_irqrestore(&tunables->eff_lock, flags);
++
++	return count;
++}
++
++static ssize_t up_delay_show(struct gov_attr_set *attr_set, char *buf)
++{
++	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
++	unsigned long flags;
++	ssize_t ret = 0;
++	int i;
++
++	raw_spin_lock_irqsave(&tunables->eff_lock, flags);
++	for (i = 0; i < tunables->nup_delay; i++)
++		ret += scnprintf(buf + ret, PAGE_SIZE - ret, "%u%s",
++				 tunables->up_delay[i],
++				 i + 1 < tunables->nup_delay ? " " : "\n");
++	raw_spin_unlock_irqrestore(&tunables->eff_lock, flags);
++
++	return ret;
++}
++
++static ssize_t up_delay_store(struct gov_attr_set *attr_set,
++			      const char *buf, size_t count)
++{
++	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
++	struct sugov_policy *sg_policy;
++	unsigned int tmp[MAX_EFF_STEPS];
++	unsigned long flags;
++	int n;
++
++	n = parse_eff_array(buf, tmp, MAX_EFF_STEPS);
++	if (n < 0)
++		return n;
++
++	raw_spin_lock_irqsave(&tunables->eff_lock, flags);
++	memcpy(tunables->up_delay, tmp, n * sizeof(unsigned int));
++	tunables->nup_delay = n;
++	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
++		sg_policy->current_step = 0;
++		WRITE_ONCE(sg_policy->first_hp_request_time, 0);
++	}
++	raw_spin_unlock_irqrestore(&tunables->eff_lock, flags);
++
++	return count;
++}
++
+ static struct governor_attr hispeed_load = __ATTR_RW(hispeed_load);
+ static struct governor_attr hispeed_freq = __ATTR_RW(hispeed_freq);
+ static struct governor_attr rtg_boost_freq = __ATTR_RW(rtg_boost_freq);
+ static struct governor_attr pl = __ATTR_RW(pl);
++static struct governor_attr efficient_freq = __ATTR_RW(efficient_freq);
++static struct governor_attr up_delay = __ATTR_RW(up_delay);
+ 
+ static struct attribute *sugov_attributes[] = {
+ 	&up_rate_limit_us.attr,
+@@ -1077,6 +1270,8 @@ static struct attribute *sugov_attributes[] = {
+ 	&hispeed_freq.attr,
+ 	&rtg_boost_freq.attr,
+ 	&pl.attr,
++	&efficient_freq.attr,
++	&up_delay.attr,
+ 	NULL
+ };
+ 
+@@ -1170,6 +1365,11 @@ static struct sugov_tunables *sugov_tunables_alloc(struct sugov_policy *sg_polic
+ 
+ 	tunables = kzalloc(sizeof(*tunables), GFP_KERNEL);
+ 	if (tunables) {
++		raw_spin_lock_init(&tunables->eff_lock);
++		tunables->efficient_freq[0] = 0;
++		tunables->nefficient_freq = 1;
++		tunables->up_delay[0] = 0;
++		tunables->nup_delay = 1;
+ 		gov_attr_set_init(&tunables->attr_set, &sg_policy->tunables_hook);
+ 		if (!have_governor_per_policy())
+ 			global_tunables = tunables;
+@@ -1201,6 +1401,12 @@ static void sugov_tunables_save(struct cpufreq_policy *policy,
+ 	cached->hispeed_freq = tunables->hispeed_freq;
+ 	cached->up_rate_limit_us = tunables->up_rate_limit_us;
+ 	cached->down_rate_limit_us = tunables->down_rate_limit_us;
++	memcpy(cached->efficient_freq, tunables->efficient_freq,
++	       sizeof(cached->efficient_freq));
++	cached->nefficient_freq = tunables->nefficient_freq;
++	memcpy(cached->up_delay, tunables->up_delay,
++	       sizeof(cached->up_delay));
++	cached->nup_delay = tunables->nup_delay;
+ }
+ 
+ static void sugov_clear_global_tunables(void)
+@@ -1224,6 +1430,12 @@ static void sugov_tunables_restore(struct cpufreq_policy *policy)
+ 	tunables->hispeed_freq = cached->hispeed_freq;
+ 	tunables->up_rate_limit_us = cached->up_rate_limit_us;
+ 	tunables->down_rate_limit_us = cached->down_rate_limit_us;
++	memcpy(tunables->efficient_freq, cached->efficient_freq,
++	       sizeof(tunables->efficient_freq));
++	tunables->nefficient_freq = cached->nefficient_freq;
++	memcpy(tunables->up_delay, cached->up_delay,
++	       sizeof(tunables->up_delay));
++	tunables->nup_delay = cached->nup_delay;
+ }
+ 
+ static int sugov_init(struct cpufreq_policy *policy)
